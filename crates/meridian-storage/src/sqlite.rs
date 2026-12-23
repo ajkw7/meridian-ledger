@@ -2,46 +2,110 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use meridian_core::{
-    Account, AccountType, AuditRecord, CaptureHoldRequest, CreateAccountRequest,
-    CreateCurrencyRequest, Currency, DeliveryStatus, Direction, EntryStatus, FaultInjector,
-    FaultPoint, FxQuote, GENESIS_HASH, IdempotencyRecord, JournalEntry, LedgerError, OutboxEvent,
-    PostEntryRequest, PostEntryResult, Posting, PostingInput, RegisterWebhookRequest,
+    Account, AccountPosting, AccountType, AuditRecord, CaptureHoldRequest, CreateAccountRequest,
+    CreateCurrencyRequest, Currency, DELIVERY_MAX_ATTEMPTS, DeliveryStatus, Direction, EntryStatus,
+    FaultInjector, FaultPoint, FxQuote, GENESIS_HASH, IdempotencyRecord, JournalEntry, LedgerError,
+    OutboxEvent, PostEntryRequest, PostEntryResult, Posting, PostingInput, RegisterWebhookRequest,
     ReverseEntryRequest, VoidHoldRequest, WebhookDelivery, WebhookEndpoint, canonical_request_hash,
     compute_audit_hash, normal_delta, validate_currency_code, validate_postings_balanced,
+    validate_webhook_url,
 };
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params,
+};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::schema::{SCHEMA_SQL, TRIGGERS_SQL};
+use crate::page::{ListQuery, Page, PageRequest};
+use crate::schema::{MIGRATIONS, TRIGGERS_SQL, migrate_in_tx, schema_version};
+
+/// All ledger tables as of one point in time; see [`SqliteLedgerStore::read_snapshot`].
+pub struct LedgerSnapshot {
+    pub accounts: Vec<Account>,
+    pub entries: Vec<JournalEntry>,
+    pub audit_records: Vec<AuditRecord>,
+    pub outbox_events: Vec<OutboxEvent>,
+    pub idempotency_records: Vec<IdempotencyRecord>,
+    pub deliveries: Vec<WebhookDelivery>,
+}
+
+/// Source of the current time; see [`SqliteLedgerStore::with_clock`].
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// The `void_reason` of a hold released because it expired.
+pub(crate) const EXPIRED_REASON: &str = "expired";
+/// How long a connection waits for others before it reports that the database is locked.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct SqliteLedgerStore {
     db_path: PathBuf,
+    clock: Clock,
     fault_injector: Option<Arc<FaultInjector>>,
     max_busy_retries: u32,
 }
 
 impl SqliteLedgerStore {
+    /// Opens a ledger, creating the file if needed and upgrading an older schema in place.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let db_path = path.as_ref().to_path_buf();
         let store = Self {
             db_path,
+            clock: Arc::new(Utc::now),
             fault_injector: None,
             max_busy_retries: 12,
         };
         let conn = store.open_conn()?;
-        conn.execute_batch(SCHEMA_SQL).map_err(map_sqlite_err)?;
+        if schema_version(&conn)? != MIGRATIONS.len() as i64 {
+            store.with_serializable_tx(false, |tx| Ok((migrate_in_tx(tx, MIGRATIONS)?, true)))?;
+        }
         conn.execute_batch(TRIGGERS_SQL).map_err(map_sqlite_err)?;
         Ok(store)
     }
 
+    /// Opens a ledger that must already exist: never creates a file, and leaves a file that is not
+    /// a ledger untouched.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(LedgerError::InvalidInput(format!(
+                "no ledger database at {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(map_sqlite_err)?;
+        let is_ledger: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal_entries')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        drop(conn);
+        if !is_ledger {
+            return Err(LedgerError::InvalidInput(format!(
+                "{} is not a ledger database",
+                path.display()
+            )));
+        }
+        Self::open(path)
+    }
+
     pub fn with_fault_injector(mut self, injector: Arc<FaultInjector>) -> Self {
         self.fault_injector = Some(injector);
+        self
+    }
+
+    /// Replaces the clock that dates journal entries and decides when holds expire. Webhook
+    /// scheduling and audit timestamps keep using the system clock.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -55,14 +119,18 @@ impl SqliteLedgerStore {
 
     fn open_conn(&self) -> Result<Connection, LedgerError> {
         let conn = Connection::open(&self.db_path).map_err(map_sqlite_err)?;
-        conn.busy_timeout(Duration::from_millis(5000))
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sqlite_err)?;
+        // SQLite does not apply the busy timeout when it switches a file to WAL, so processes
+        // that open an old or new file at the same time have to wait for each other here.
+        let deadline = Instant::now() + BUSY_TIMEOUT;
+        while let Err(err) = conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            if !is_busy_error(&err) || Instant::now() >= deadline {
+                return Err(map_sqlite_err(err));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
             .map_err(map_sqlite_err)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;",
-        )
-        .map_err(map_sqlite_err)?;
         Ok(conn)
     }
 
@@ -72,7 +140,11 @@ impl SqliteLedgerStore {
             .is_some_and(|inj| inj.should_trigger(point))
     }
 
-    fn with_serializable_tx<T, F>(&self, allow_fault_injection: bool, mut op: F) -> Result<T, LedgerError>
+    fn with_serializable_tx<T, F>(
+        &self,
+        allow_fault_injection: bool,
+        mut op: F,
+    ) -> Result<T, LedgerError>
     where
         F: FnMut(&Transaction<'_>) -> Result<(T, bool), LedgerError>,
     {
@@ -199,37 +271,34 @@ impl SqliteLedgerStore {
                 name: name.clone(),
                 created_at: now,
             };
-            append_audit_in_tx(tx, "currency.created", "system", "currency", &code, &currency)?;
+            append_audit_in_tx(
+                tx,
+                "currency.created",
+                "system",
+                "currency",
+                &code,
+                &currency,
+            )?;
             Ok((currency, true))
         })
     }
 
     pub fn list_currencies(&self) -> Result<Vec<Currency>, LedgerError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT code, exponent, name, created_at FROM currencies ORDER BY code")
-            .map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                let code: String = row.get(0)?;
-                let exponent: u8 = row.get(1)?;
-                let name: String = row.get(2)?;
-                let created_at: String = row.get(3)?;
-                Ok((code, exponent, name, created_at))
-            })
-            .map_err(map_sqlite_err)?;
+        Ok(self.currencies_page(&PageRequest::default())?.items)
+    }
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (code, exponent, name, created_at) = row.map_err(map_sqlite_err)?;
-            out.push(Currency {
-                code,
-                exponent,
-                name,
-                created_at: parse_ts(&created_at)?,
-            });
+    pub fn currencies_page(&self, page: &PageRequest) -> Result<Page<Currency>, LedgerError> {
+        ListQuery {
+            select: "SELECT code, exponent, name, created_at FROM currencies",
+            filter: "",
+            filter_arg: None,
+            table: "currencies",
+            id: "code",
+            order: "code",
         }
-        Ok(out)
+        .fetch(&self.open_conn()?, page, row_to_currency, |c| {
+            c.code.clone()
+        })
     }
 
     pub fn create_account(&self, req: &CreateAccountRequest) -> Result<Account, LedgerError> {
@@ -260,6 +329,16 @@ impl SqliteLedgerStore {
                 .map_err(map_sqlite_err)?;
             if exists_curr.is_none() {
                 return Err(LedgerError::CurrencyNotFound(currency.clone()));
+            }
+            let code_taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE code = ?1)",
+                    params![code],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            if code_taken {
+                return Err(LedgerError::DuplicateAccountCode(code.clone()));
             }
 
             let now = Utc::now();
@@ -348,22 +427,11 @@ impl SqliteLedgerStore {
     }
 
     pub fn list_accounts(&self) -> Result<Vec<Account>, LedgerError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, code, name, account_type, currency, allow_negative,
-                        min_balance, max_balance, frozen, posted_balance,
-                        pending_increase, pending_decrease, version, metadata_json,
-                        created_at, updated_at
-                 FROM accounts ORDER BY code",
-            )
-            .map_err(map_sqlite_err)?;
-        let rows = stmt.query_map([], row_to_account).map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(map_sqlite_err)?);
-        }
-        Ok(out)
+        load_accounts(&self.open_conn()?)
+    }
+
+    pub fn accounts_page(&self, page: &PageRequest) -> Result<Page<Account>, LedgerError> {
+        load_accounts_page(&self.open_conn()?, page)
     }
 
     pub fn set_account_frozen(
@@ -417,13 +485,36 @@ impl SqliteLedgerStore {
             ));
         }
         validate_postings_balanced(&req.postings)?;
+        if let Some(expires_at) = req.expires_at {
+            if !req.pending {
+                return Err(LedgerError::InvalidInput(
+                    "expires_at is only allowed on a pending entry".to_string(),
+                ));
+            }
+            // Stored timestamps are compared as text, which needs four-digit years.
+            if expires_at.year() > 9999 {
+                return Err(LedgerError::InvalidInput(
+                    "expires_at must be before the year 10000".to_string(),
+                ));
+            }
+        }
 
         let req_hash = canonical_request_hash(&PostEntryHashPayload::from_request(req))?;
         let scope = "post_entry";
 
         self.with_serializable_tx(true, |tx| {
-            if let Some(replayed) = check_idempotency_in_tx(tx, scope, key, &req_hash)? {
+            if let Some(replayed) = check_idempotency_in_tx(tx, scope, key, &[&req_hash])? {
                 return Ok((replayed, false));
+            }
+
+            // Checked after the replay above, so a late retry still gets its original result.
+            let now = (self.clock)();
+            if let Some(expires_at) = req.expires_at
+                && expires_at <= now
+            {
+                return Err(LedgerError::InvalidInput(format!(
+                    "expires_at {expires_at} is not in the future"
+                )));
             }
 
             let mut account_ids: Vec<String> =
@@ -488,7 +579,6 @@ impl SqliteLedgerStore {
             }
 
             let mut new_versions = BTreeMap::new();
-            let now = Utc::now();
             let now_s = fmt_ts(&now);
 
             for (aid, delta) in &deltas {
@@ -514,6 +604,7 @@ impl SqliteLedgerStore {
                 req.fx_quote.as_ref(),
                 &req.metadata,
                 &req.postings,
+                req.expires_at,
                 &now,
             )?;
 
@@ -522,7 +613,14 @@ impl SqliteLedgerStore {
             } else {
                 "entry.posted"
             };
-            append_audit_in_tx(tx, event_type, &req.actor, "journal_entry", &entry.id, &entry)?;
+            append_audit_in_tx(
+                tx,
+                event_type,
+                &req.actor,
+                "journal_entry",
+                &entry.id,
+                &entry,
+            )?;
             emit_outbox_in_tx(tx, event_type, &entry.id, &entry)?;
 
             let result = PostEntryResult {
@@ -550,11 +648,19 @@ impl SqliteLedgerStore {
                 "idempotency_key must not be empty".to_string(),
             ));
         }
-        let req_hash = canonical_request_hash(req)?;
+        // Versions are a precondition, not part of what is asked for: a retry may carry new ones.
+        let req_hash = canonical_request_hash(&ReverseEntryRequest {
+            expected_versions: BTreeMap::new(),
+            ..req.clone()
+        })?;
+        // Keys stored by older builds hashed the versions too; an exact retry must still match.
+        let legacy_hash = canonical_request_hash(req)?;
         let scope = "reverse_entry";
 
         self.with_serializable_tx(true, |tx| {
-            if let Some(replayed) = check_idempotency_in_tx(tx, scope, key, &req_hash)? {
+            if let Some(replayed) =
+                check_idempotency_in_tx(tx, scope, key, &[&req_hash, &legacy_hash])?
+            {
                 return Ok((replayed, false));
             }
 
@@ -619,7 +725,7 @@ impl SqliteLedgerStore {
                     .ok_or(LedgerError::ArithmeticOverflow)?;
             }
 
-            let now = Utc::now();
+            let now = (self.clock)();
             let now_s = fmt_ts(&now);
             let mut new_versions = BTreeMap::new();
             for (aid, delta) in &deltas {
@@ -642,10 +748,18 @@ impl SqliteLedgerStore {
                 original.fx_quote.as_ref(),
                 &meta,
                 &reversed_postings,
+                None,
                 &now,
             )?;
 
-            append_audit_in_tx(tx, "entry.reversed", &req.actor, "journal_entry", &entry.id, &entry)?;
+            append_audit_in_tx(
+                tx,
+                "entry.reversed",
+                &req.actor,
+                "journal_entry",
+                &entry.id,
+                &entry,
+            )?;
             emit_outbox_in_tx(tx, "entry.reversed", &entry.id, &entry)?;
 
             let result = PostEntryResult {
@@ -673,15 +787,33 @@ impl SqliteLedgerStore {
                 "idempotency_key must not be empty".to_string(),
             ));
         }
-        let req_hash = canonical_request_hash(req)?;
+        // Versions are a precondition, not part of what is asked for: a retry may carry new ones.
+        let req_hash = canonical_request_hash(&CaptureHoldRequest {
+            expected_versions: BTreeMap::new(),
+            ..req.clone()
+        })?;
+        // Keys stored by older builds hashed the versions too; an exact retry must still match.
+        let legacy_hash = canonical_request_hash(req)?;
         let scope = "capture_hold";
 
         self.with_serializable_tx(true, |tx| {
-            if let Some(replayed) = check_idempotency_in_tx(tx, scope, key, &req_hash)? {
+            if let Some(replayed) =
+                check_idempotency_in_tx(tx, scope, key, &[&req_hash, &legacy_hash])?
+            {
                 return Ok((replayed, false));
             }
 
             let hold = load_entry_in_tx(tx, &req.hold_entry_id)?;
+            // Read under the write lock: what decides is when the capture takes effect.
+            let now = (self.clock)();
+            if let Some(expires_at) = hold.expires_at
+                && expires_at <= if hold.status == EntryStatus::Pending { now } else { hold.updated_at }
+            {
+                return Err(LedgerError::HoldExpired {
+                    entry_id: hold.id.clone(),
+                    expires_at,
+                });
+            }
             if hold.status != EntryStatus::Pending {
                 return Err(LedgerError::InvalidHoldState {
                     entry_id: hold.id.clone(),
@@ -777,7 +909,6 @@ impl SqliteLedgerStore {
                     .ok_or(LedgerError::ArithmeticOverflow)?;
             }
 
-            let now = Utc::now();
             let now_s = fmt_ts(&now);
             let mut new_versions = BTreeMap::new();
             for (aid, delta) in &deltas {
@@ -800,6 +931,7 @@ impl SqliteLedgerStore {
                 hold.fx_quote.as_ref(),
                 &meta,
                 &capture_postings,
+                None,
                 &now,
             )?;
 
@@ -845,15 +977,23 @@ impl SqliteLedgerStore {
                 "idempotency_key must not be empty".to_string(),
             ));
         }
-        let req_hash = canonical_request_hash(req)?;
+        // Versions are a precondition, not part of what is asked for: a retry may carry new ones.
+        let req_hash = canonical_request_hash(&VoidHoldRequest {
+            expected_versions: BTreeMap::new(),
+            ..req.clone()
+        })?;
+        // Keys stored by older builds hashed the versions too; an exact retry must still match.
+        let legacy_hash = canonical_request_hash(req)?;
         let scope = "void_hold";
 
         self.with_serializable_tx(true, |tx| {
-            if let Some(replayed) = check_idempotency_in_tx(tx, scope, key, &req_hash)? {
+            if let Some(replayed) =
+                check_idempotency_in_tx(tx, scope, key, &[&req_hash, &legacy_hash])?
+            {
                 return Ok((replayed, false));
             }
 
-            let mut hold = load_entry_in_tx(tx, &req.hold_entry_id)?;
+            let hold = load_entry_in_tx(tx, &req.hold_entry_id)?;
             if hold.status != EntryStatus::Pending {
                 return Err(LedgerError::InvalidHoldState {
                     entry_id: hold.id.clone(),
@@ -869,61 +1009,12 @@ impl SqliteLedgerStore {
             account_ids.sort();
             account_ids.dedup();
 
-            let mut accounts = load_accounts_map_in_tx(tx, &account_ids)?;
+            let accounts = load_accounts_map_in_tx(tx, &account_ids)?;
             verify_expected_versions(&accounts, &req.expected_versions)?;
 
-            let mut deltas: BTreeMap<String, AccountDelta> = BTreeMap::new();
-            for p in &hold.postings {
-                let acct = accounts
-                    .get(&p.account_id)
-                    .ok_or_else(|| LedgerError::AccountNotFound(p.account_id.clone()))?;
-                let nd = normal_delta(acct.account_type, p.direction, p.amount)?;
-                let d = deltas.entry(acct.id.clone()).or_default();
-                if nd >= 0 {
-                    d.pending_inc_delta = d
-                        .pending_inc_delta
-                        .checked_sub(nd)
-                        .ok_or(LedgerError::ArithmeticOverflow)?;
-                } else {
-                    let abs = nd.checked_neg().ok_or(LedgerError::ArithmeticOverflow)?;
-                    d.pending_dec_delta = d
-                        .pending_dec_delta
-                        .checked_sub(abs)
-                        .ok_or(LedgerError::ArithmeticOverflow)?;
-                }
-            }
-
-            let now = Utc::now();
-            let now_s = fmt_ts(&now);
-            let mut new_versions = BTreeMap::new();
-            for (aid, delta) in &deltas {
-                let acct = accounts
-                    .get_mut(aid)
-                    .ok_or_else(|| LedgerError::AccountNotFound(aid.clone()))?;
-                acct.pending_increase = acct
-                    .pending_increase
-                    .checked_add(delta.pending_inc_delta)
-                    .ok_or(LedgerError::ArithmeticOverflow)?;
-                acct.pending_decrease = acct
-                    .pending_decrease
-                    .checked_add(delta.pending_dec_delta)
-                    .ok_or(LedgerError::ArithmeticOverflow)?;
-                acct.updated_at = now;
-                update_account_in_tx(tx, acct, &now_s)?;
-                new_versions.insert(aid.clone(), acct.version);
-            }
-
-            tx.execute(
-                "UPDATE journal_entries SET status = 'voided', updated_at = ?1
-                 WHERE id = ?2 AND status = 'pending'",
-                params![now_s, hold.id],
-            )
-            .map_err(map_sqlite_err)?;
-            hold.status = EntryStatus::Voided;
-            hold.updated_at = now;
-
-            append_audit_in_tx(tx, "hold.voided", &req.actor, "journal_entry", &hold.id, &hold)?;
-            emit_outbox_in_tx(tx, "hold.voided", &hold.id, &hold)?;
+            let now = (self.clock)();
+            let (hold, new_versions) =
+                release_hold_in_tx(tx, hold, &req.reason, "hold.voided", &req.actor, now)?;
 
             let result = PostEntryResult {
                 entry: hold,
@@ -937,179 +1028,126 @@ impl SqliteLedgerStore {
                 &req_hash,
                 &result,
                 Some(&result.entry.id),
-                &now_s,
+                &fmt_ts(&now),
             )?;
             Ok((result, true))
         })
     }
 
-    pub fn get_entry(&self, entry_id: &str) -> Result<JournalEntry, LedgerError> {
-        let conn = self.open_conn()?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(map_sqlite_err)?;
-        load_entry_in_tx(&tx, entry_id)
-    }
-
-    pub fn list_postings_for_account(&self, account_id: &str) -> Result<Vec<Posting>, LedgerError> {
+    /// Open holds whose expiry has passed, longest overdue first.
+    pub fn due_hold_ids(&self) -> Result<Vec<String>, LedgerError> {
         let conn = self.open_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, entry_id, ordinal, account_id, direction, amount, currency, memo, created_at
-                 FROM postings WHERE account_id = ?1 ORDER BY created_at, ordinal",
+                "SELECT id FROM journal_entries
+                 WHERE status = 'pending' AND expires_at <= ?1
+                 ORDER BY expires_at, id",
             )
             .map_err(map_sqlite_err)?;
         let rows = stmt
-            .query_map(params![account_id], row_to_posting)
+            .query_map(params![fmt_ts(&(self.clock)())], |r| r.get(0))
             .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(map_sqlite_err)?);
         }
         Ok(out)
+    }
+
+    /// Voids a hold whose expiry has passed and releases its funds. Returns `None`, changing
+    /// nothing, if the hold is already settled or not due, so repeating the call is safe.
+    pub fn expire_hold(&self, entry_id: &str) -> Result<Option<JournalEntry>, LedgerError> {
+        self.with_serializable_tx(true, |tx| {
+            let hold = load_entry_in_tx(tx, entry_id)?;
+            let now = (self.clock)();
+            if hold.status != EntryStatus::Pending || hold.expires_at.is_none_or(|t| t > now) {
+                return Ok((None, false));
+            }
+            let (hold, _) =
+                release_hold_in_tx(tx, hold, EXPIRED_REASON, "hold.expired", "system", now)?;
+            Ok((Some(hold), true))
+        })
+    }
+
+    pub fn get_entry(&self, entry_id: &str) -> Result<JournalEntry, LedgerError> {
+        let conn = self.open_conn()?;
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        load_entry_in_tx(&tx, entry_id)
+    }
+
+    /// Holds that have been neither captured nor voided, oldest first.
+    pub fn open_holds_page(&self, page: &PageRequest) -> Result<Page<JournalEntry>, LedgerError> {
+        let conn = self.open_conn()?;
+        // Entries and postings are separate queries, so read both from one snapshot.
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        let mut holds = ListQuery {
+            select: "SELECT id, status, description, external_ref, reverses_entry_id,
+                            settled_entry_id, fx_quote_json, metadata_json, created_at, updated_at,
+                            void_reason, expires_at
+                     FROM journal_entries",
+            // Spelled out rather than bound, so that SQLite can use the partial index.
+            filter: "status = 'pending'",
+            filter_arg: None,
+            table: "journal_entries",
+            id: "id",
+            order: "created_at, id",
+        }
+        .fetch(&tx, page, row_to_entry_header, |e| e.id.clone())?;
+        for hold in &mut holds.items {
+            hold.postings = load_postings_in_tx(&tx, &hold.id)?;
+        }
+        Ok(holds)
+    }
+
+    pub fn list_postings_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<AccountPosting>, LedgerError> {
+        Ok(self
+            .account_postings_page(account_id, &PageRequest::default())?
+            .items)
+    }
+
+    pub fn account_postings_page(
+        &self,
+        account_id: &str,
+        page: &PageRequest,
+    ) -> Result<Page<AccountPosting>, LedgerError> {
+        ListQuery {
+            select: "SELECT p.id, p.entry_id, p.ordinal, p.account_id, p.direction, p.amount, p.currency,
+                            p.memo, p.created_at, e.status
+                     FROM postings p
+                     JOIN journal_entries e ON e.id = p.entry_id",
+            filter: "p.account_id = ?1",
+            filter_arg: Some(account_id),
+            table: "postings p",
+            id: "p.id",
+            order: "p.created_at, p.ordinal, p.id",
+        }
+        .fetch(&self.open_conn()?, page, row_to_account_posting, |p| p.posting.id.clone())
     }
 
     pub fn all_journal_entries_with_postings(&self) -> Result<Vec<JournalEntry>, LedgerError> {
         let conn = self.open_conn()?;
-        let mut entry_stmt = conn
-            .prepare(
-                "SELECT id, status, description, external_ref, reverses_entry_id,
-                        settled_entry_id, fx_quote_json, metadata_json, created_at, updated_at
-                 FROM journal_entries ORDER BY created_at, id",
-            )
-            .map_err(map_sqlite_err)?;
-        let mut entries = Vec::new();
-        let entry_rows = entry_stmt
-            .query_map([], row_to_entry_header)
-            .map_err(map_sqlite_err)?;
-        for row in entry_rows {
-            entries.push(row.map_err(map_sqlite_err)?);
-        }
-        drop(entry_stmt);
-
-        let mut posting_stmt = conn
-            .prepare(
-                "SELECT id, entry_id, ordinal, account_id, direction, amount, currency, memo, created_at
-                 FROM postings ORDER BY entry_id, ordinal",
-            )
-            .map_err(map_sqlite_err)?;
-        let mut postings_by_entry: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
-        let posting_rows = posting_stmt
-            .query_map([], row_to_posting)
-            .map_err(map_sqlite_err)?;
-        for row in posting_rows {
-            let p = row.map_err(map_sqlite_err)?;
-            postings_by_entry
-                .entry(p.entry_id.clone())
-                .or_default()
-                .push(p);
-        }
-
-        for entry in &mut entries {
-            entry.postings = postings_by_entry.remove(&entry.id).unwrap_or_default();
-        }
-        Ok(entries)
+        // Entries and postings are two queries, so read both from one snapshot.
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        load_journal_entries_with_postings(&tx)
     }
 
     pub fn list_audit_records(&self) -> Result<Vec<AuditRecord>, LedgerError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, timestamp, event_type, actor, entity_type, entity_id,
-                        payload_json, prev_hash, entry_hash
-                 FROM audit_log ORDER BY seq ASC",
-            )
-            .map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(AuditRecord {
-                    seq: row.get(0)?,
-                    timestamp: row.get(1)?,
-                    event_type: row.get(2)?,
-                    actor: row.get(3)?,
-                    entity_type: row.get(4)?,
-                    entity_id: row.get(5)?,
-                    payload_json: row.get(6)?,
-                    prev_hash: row.get(7)?,
-                    entry_hash: row.get(8)?,
-                })
-            })
-            .map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(map_sqlite_err)?);
-        }
-        Ok(out)
+        load_audit_records(&self.open_conn()?)
+    }
+
+    pub fn audit_records_page(&self, page: &PageRequest) -> Result<Page<AuditRecord>, LedgerError> {
+        load_audit_records_page(&self.open_conn()?, page)
     }
 
     pub fn list_outbox_events(&self) -> Result<Vec<OutboxEvent>, LedgerError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, event_type, aggregate_id, payload_json, created_at
-                 FROM outbox_events ORDER BY created_at ASC",
-            )
-            .map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, event_type, aggregate_id, payload_json, created_at) =
-                row.map_err(map_sqlite_err)?;
-            out.push(OutboxEvent {
-                id,
-                event_type,
-                aggregate_id,
-                payload_json,
-                created_at: parse_ts(&created_at)?,
-            });
-        }
-        Ok(out)
+        load_outbox_events(&self.open_conn()?)
     }
 
     pub fn list_idempotency_records(&self) -> Result<Vec<IdempotencyRecord>, LedgerError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT scope, idempotency_key, request_hash, response_json, journal_entry_id, created_at
-                 FROM idempotency_keys ORDER BY created_at ASC",
-            )
-            .map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (scope, idempotency_key, request_hash, response_json, journal_entry_id, created_at) =
-                row.map_err(map_sqlite_err)?;
-            out.push(IdempotencyRecord {
-                scope,
-                idempotency_key,
-                request_hash,
-                response_json,
-                journal_entry_id,
-                created_at: parse_ts(&created_at)?,
-            });
-        }
-        Ok(out)
+        load_idempotency_records(&self.open_conn()?)
     }
 
     pub fn register_webhook(
@@ -1123,6 +1161,7 @@ impl SqliteLedgerStore {
                 "webhook url and secret must not be empty".to_string(),
             ));
         }
+        validate_webhook_url(&url)?;
 
         self.with_serializable_tx(false, |tx| {
             let id = format!("wh_{}", Uuid::new_v4().simple());
@@ -1153,39 +1192,84 @@ impl SqliteLedgerStore {
     }
 
     pub fn list_webhooks(&self) -> Result<Vec<WebhookEndpoint>, LedgerError> {
+        Ok(self.webhooks_page(&PageRequest::default())?.items)
+    }
+
+    pub fn webhooks_page(&self, page: &PageRequest) -> Result<Page<WebhookEndpoint>, LedgerError> {
+        ListQuery {
+            select: "SELECT id, url, secret, event_types_json, active, created_at
+                     FROM webhook_endpoints",
+            filter: "",
+            filter_arg: None,
+            table: "webhook_endpoints",
+            id: "id",
+            order: "created_at, id",
+        }
+        .fetch(&self.open_conn()?, page, row_to_webhook, |w| w.id.clone())
+    }
+
+    /// Disables or re-enables a webhook. While disabled it is sent nothing: new events are not
+    /// queued for it, and deliveries already queued wait until it is enabled again. An attempt
+    /// already leased by a dispatcher may still go out.
+    pub fn set_webhook_active(
+        &self,
+        endpoint_id: &str,
+        active: bool,
+        actor: &str,
+    ) -> Result<WebhookEndpoint, LedgerError> {
+        self.with_serializable_tx(false, |tx| {
+            let mut ep = tx
+                .query_row(
+                    "SELECT id, url, secret, event_types_json, active, created_at
+                     FROM webhook_endpoints WHERE id = ?1",
+                    params![endpoint_id],
+                    row_to_webhook,
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+                .ok_or_else(|| LedgerError::WebhookNotFound(endpoint_id.to_string()))?;
+            if ep.active == active {
+                return Ok((ep, false));
+            }
+            tx.execute(
+                "UPDATE webhook_endpoints SET active = ?1 WHERE id = ?2",
+                params![i32::from(active), endpoint_id],
+            )
+            .map_err(map_sqlite_err)?;
+            ep.active = active;
+            let ev_type = if active {
+                "webhook.enabled"
+            } else {
+                "webhook.disabled"
+            };
+            append_audit_in_tx(tx, ev_type, actor, "webhook", endpoint_id, &ep)?;
+            Ok((ep, true))
+        })
+    }
+
+    /// Endpoints that currently have at least one delivery ready to be leased.
+    pub fn endpoints_with_due_deliveries(&self) -> Result<Vec<String>, LedgerError> {
         let conn = self.open_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, url, secret, event_types_json, active, created_at
-                 FROM webhook_endpoints ORDER BY created_at ASC",
+                "SELECT d.endpoint_id
+                 FROM webhook_deliveries d
+                 JOIN webhook_endpoints e ON e.id = d.endpoint_id
+                 WHERE e.active = 1
+                   AND (
+                        (d.status = 'pending' AND d.next_attempt_at <= ?1)
+                        OR (d.status = 'in_flight' AND d.locked_until <= ?1)
+                   )
+                 GROUP BY d.endpoint_id
+                 ORDER BY MIN(d.next_attempt_at)",
             )
             .map_err(map_sqlite_err)?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i32>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
+            .query_map(params![fmt_ts(&Utc::now())], |r| r.get(0))
             .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, url, secret, event_types_json, active, created_at) =
-                row.map_err(map_sqlite_err)?;
-            let event_types: Vec<String> =
-                serde_json::from_str(&event_types_json).map_err(map_json_err)?;
-            out.push(WebhookEndpoint {
-                id,
-                url,
-                secret,
-                event_types,
-                active: active != 0,
-                created_at: parse_ts(&created_at)?,
-            });
+            out.push(row.map_err(map_sqlite_err)?);
         }
         Ok(out)
     }
@@ -1193,6 +1277,7 @@ impl SqliteLedgerStore {
     pub fn lease_due_deliveries(
         &self,
         worker_id: &str,
+        endpoint_id: &str,
         limit: usize,
         lease_secs: i64,
     ) -> Result<Vec<WebhookDelivery>, LedgerError> {
@@ -1212,6 +1297,7 @@ impl SqliteLedgerStore {
                      JOIN outbox_events o ON o.id = d.outbox_event_id
                      JOIN webhook_endpoints e ON e.id = d.endpoint_id
                      WHERE e.active = 1
+                       AND d.endpoint_id = ?3
                        AND (
                             (d.status = 'pending' AND d.next_attempt_at <= ?1)
                             OR (d.status = 'in_flight' AND d.locked_until <= ?1)
@@ -1223,7 +1309,7 @@ impl SqliteLedgerStore {
 
             let mut candidates = Vec::new();
             let rows = stmt
-                .query_map(params![now_s, limit as i64], row_to_delivery)
+                .query_map(params![now_s, limit as i64, endpoint_id], row_to_delivery)
                 .map_err(map_sqlite_err)?;
             for row in rows {
                 candidates.push(row.map_err(map_sqlite_err)?);
@@ -1288,9 +1374,13 @@ impl SqliteLedgerStore {
         })
     }
 
+    /// Records a successful attempt. Fails unless `worker_id` still holds the lease it was given
+    /// for this `attempt`; the attempt number tells apart two leases taken by the same worker.
     pub fn mark_delivery_succeeded(
         &self,
         delivery_id: &str,
+        worker_id: &str,
+        attempt: u32,
         http_status: u16,
     ) -> Result<(), LedgerError> {
         self.with_serializable_tx(false, |tx| {
@@ -1305,20 +1395,30 @@ impl SqliteLedgerStore {
                          locked_until = NULL,
                          delivered_at = ?2,
                          updated_at = ?2
-                     WHERE id = ?3",
-                    params![i32::from(http_status), now_s, delivery_id],
+                     WHERE id = ?3 AND status = 'in_flight' AND locked_by = ?4 AND attempts = ?5",
+                    params![
+                        i32::from(http_status),
+                        now_s,
+                        delivery_id,
+                        worker_id,
+                        attempt
+                    ],
                 )
                 .map_err(map_sqlite_err)?;
             if updated == 0 {
-                return Err(LedgerError::DeliveryNotFound(delivery_id.to_string()));
+                return Err(lease_lost_error(tx, delivery_id, worker_id, attempt)?);
             }
             Ok(((), true))
         })
     }
 
+    /// Records a failed attempt, under the same lease rules as [`Self::mark_delivery_succeeded`].
+    #[allow(clippy::too_many_arguments)]
     pub fn mark_delivery_failed(
         &self,
         delivery_id: &str,
+        worker_id: &str,
+        attempt: u32,
         http_status: Option<u16>,
         error_msg: &str,
         next_attempt_at: DateTime<Utc>,
@@ -1341,19 +1441,21 @@ impl SqliteLedgerStore {
                          locked_by = NULL,
                          locked_until = NULL,
                          updated_at = ?5
-                     WHERE id = ?6",
+                     WHERE id = ?6 AND status = 'in_flight' AND locked_by = ?7 AND attempts = ?8",
                     params![
                         status,
                         http_status.map(i32::from),
                         error_msg,
                         fmt_ts(&next_attempt_at),
                         now_s,
-                        delivery_id
+                        delivery_id,
+                        worker_id,
+                        attempt
                     ],
                 )
                 .map_err(map_sqlite_err)?;
             if updated == 0 {
-                return Err(LedgerError::DeliveryNotFound(delivery_id.to_string()));
+                return Err(lease_lost_error(tx, delivery_id, worker_id, attempt)?);
             }
             Ok(((), true))
         })
@@ -1367,17 +1469,22 @@ impl SqliteLedgerStore {
                     "UPDATE webhook_deliveries
                      SET status = 'pending',
                          attempts = 0,
+                         max_attempts = MAX(max_attempts, ?3),
                          next_attempt_at = ?1,
                          locked_by = NULL,
                          locked_until = NULL,
                          last_error = NULL,
                          updated_at = ?1
-                     WHERE id = ?2",
-                    params![now_s, delivery_id],
+                     WHERE id = ?2 AND status = 'dead_letter'",
+                    params![now_s, delivery_id, DELIVERY_MAX_ATTEMPTS],
                 )
                 .map_err(map_sqlite_err)?;
             if updated == 0 {
-                return Err(LedgerError::DeliveryNotFound(delivery_id.to_string()));
+                return Err(LedgerError::InvalidDeliveryState {
+                    delivery_id: delivery_id.to_string(),
+                    status: delivery_status_in_tx(tx, delivery_id)?,
+                    expected: "dead_letter".to_string(),
+                });
             }
             let d = tx
                 .query_row(
@@ -1401,35 +1508,30 @@ impl SqliteLedgerStore {
         &self,
         status_filter: Option<DeliveryStatus>,
     ) -> Result<Vec<WebhookDelivery>, LedgerError> {
+        load_deliveries(&self.open_conn()?, status_filter)
+    }
+
+    pub fn deliveries_page(
+        &self,
+        status_filter: Option<DeliveryStatus>,
+        page: &PageRequest,
+    ) -> Result<Page<WebhookDelivery>, LedgerError> {
+        load_deliveries_page(&self.open_conn()?, status_filter, page)
+    }
+
+    /// Reads every table reconciliation compares from a single read transaction, so entries
+    /// committed while it runs are either wholly visible or not visible at all.
+    pub fn read_snapshot(&self) -> Result<LedgerSnapshot, LedgerError> {
         let conn = self.open_conn()?;
-        let base_sql = "SELECT d.id, d.outbox_event_id, d.endpoint_id, e.url, e.secret,
-                               o.event_type, o.payload_json, d.status, d.attempts, d.max_attempts,
-                               d.next_attempt_at, d.last_http_status, d.last_error,
-                               d.locked_by, d.locked_until, d.delivered_at, d.created_at, d.updated_at
-                        FROM webhook_deliveries d
-                        JOIN outbox_events o ON o.id = d.outbox_event_id
-                        JOIN webhook_endpoints e ON e.id = d.endpoint_id";
-        let mut out = Vec::new();
-        if let Some(status) = status_filter {
-            let sql = format!("{base_sql} WHERE d.status = ?1 ORDER BY d.created_at ASC");
-            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
-            let rows = stmt
-                .query_map(params![status.as_str()], row_to_delivery)
-                .map_err(map_sqlite_err)?;
-            for row in rows {
-                out.push(row.map_err(map_sqlite_err)?);
-            }
-        } else {
-            let sql = format!("{base_sql} ORDER BY d.created_at ASC");
-            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
-            let rows = stmt
-                .query_map([], row_to_delivery)
-                .map_err(map_sqlite_err)?;
-            for row in rows {
-                out.push(row.map_err(map_sqlite_err)?);
-            }
-        }
-        Ok(out)
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        Ok(LedgerSnapshot {
+            accounts: load_accounts(&tx)?,
+            entries: load_journal_entries_with_postings(&tx)?,
+            audit_records: load_audit_records(&tx)?,
+            outbox_events: load_outbox_events(&tx)?,
+            idempotency_records: load_idempotency_records(&tx)?,
+            deliveries: load_deliveries(&tx, None)?,
+        })
     }
 
     /// Executes raw SQL on a standalone connection (used by `CorruptionInjector` / immutability tests).
@@ -1489,37 +1591,249 @@ impl<'a> CorruptionInjector<'a> {
     }
 }
 
+fn load_accounts(conn: &Connection) -> Result<Vec<Account>, LedgerError> {
+    Ok(load_accounts_page(conn, &PageRequest::default())?.items)
+}
+
+fn load_accounts_page(conn: &Connection, page: &PageRequest) -> Result<Page<Account>, LedgerError> {
+    ListQuery {
+        select: "SELECT id, code, name, account_type, currency, allow_negative,
+                        min_balance, max_balance, frozen, posted_balance,
+                        pending_increase, pending_decrease, version, metadata_json,
+                        created_at, updated_at
+                 FROM accounts",
+        filter: "",
+        filter_arg: None,
+        table: "accounts",
+        id: "id",
+        order: "code",
+    }
+    .fetch(conn, page, row_to_account, |a| a.id.clone())
+}
+
+fn load_journal_entries_with_postings(conn: &Connection) -> Result<Vec<JournalEntry>, LedgerError> {
+    let mut entry_stmt = conn
+        .prepare(
+            "SELECT id, status, description, external_ref, reverses_entry_id,
+                    settled_entry_id, fx_quote_json, metadata_json, created_at, updated_at,
+                    void_reason, expires_at
+             FROM journal_entries ORDER BY created_at, id",
+        )
+        .map_err(map_sqlite_err)?;
+    let mut entries = Vec::new();
+    let entry_rows = entry_stmt
+        .query_map([], row_to_entry_header)
+        .map_err(map_sqlite_err)?;
+    for row in entry_rows {
+        entries.push(row.map_err(map_sqlite_err)?);
+    }
+    drop(entry_stmt);
+
+    let mut posting_stmt = conn
+        .prepare(
+            "SELECT id, entry_id, ordinal, account_id, direction, amount, currency, memo, created_at
+             FROM postings ORDER BY entry_id, ordinal",
+        )
+        .map_err(map_sqlite_err)?;
+    let mut postings_by_entry: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+    let posting_rows = posting_stmt
+        .query_map([], row_to_posting)
+        .map_err(map_sqlite_err)?;
+    for row in posting_rows {
+        let p = row.map_err(map_sqlite_err)?;
+        postings_by_entry
+            .entry(p.entry_id.clone())
+            .or_default()
+            .push(p);
+    }
+
+    for entry in &mut entries {
+        entry.postings = postings_by_entry.remove(&entry.id).unwrap_or_default();
+    }
+    Ok(entries)
+}
+
+fn load_audit_records(conn: &Connection) -> Result<Vec<AuditRecord>, LedgerError> {
+    Ok(load_audit_records_page(conn, &PageRequest::default())?.items)
+}
+
+fn load_audit_records_page(
+    conn: &Connection,
+    page: &PageRequest,
+) -> Result<Page<AuditRecord>, LedgerError> {
+    ListQuery {
+        select: "SELECT seq, timestamp, event_type, actor, entity_type, entity_id,
+                        payload_json, prev_hash, entry_hash
+                 FROM audit_log",
+        filter: "",
+        filter_arg: None,
+        table: "audit_log",
+        id: "seq",
+        order: "seq",
+    }
+    .fetch(conn, page, row_to_audit_record, |r| r.seq.to_string())
+}
+
+fn load_outbox_events(conn: &Connection) -> Result<Vec<OutboxEvent>, LedgerError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, event_type, aggregate_id, payload_json, created_at
+             FROM outbox_events ORDER BY created_at ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, event_type, aggregate_id, payload_json, created_at) =
+            row.map_err(map_sqlite_err)?;
+        out.push(OutboxEvent {
+            id,
+            event_type,
+            aggregate_id,
+            payload_json,
+            created_at: parse_ts(&created_at)?,
+        });
+    }
+    Ok(out)
+}
+
+fn load_idempotency_records(conn: &Connection) -> Result<Vec<IdempotencyRecord>, LedgerError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT scope, idempotency_key, request_hash, response_json, journal_entry_id, created_at
+             FROM idempotency_keys ORDER BY created_at ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (scope, idempotency_key, request_hash, response_json, journal_entry_id, created_at) =
+            row.map_err(map_sqlite_err)?;
+        out.push(IdempotencyRecord {
+            scope,
+            idempotency_key,
+            request_hash,
+            response_json,
+            journal_entry_id,
+            created_at: parse_ts(&created_at)?,
+        });
+    }
+    Ok(out)
+}
+
+fn load_deliveries(
+    conn: &Connection,
+    status_filter: Option<DeliveryStatus>,
+) -> Result<Vec<WebhookDelivery>, LedgerError> {
+    Ok(load_deliveries_page(conn, status_filter, &PageRequest::default())?.items)
+}
+
+fn load_deliveries_page(
+    conn: &Connection,
+    status_filter: Option<DeliveryStatus>,
+    page: &PageRequest,
+) -> Result<Page<WebhookDelivery>, LedgerError> {
+    ListQuery {
+        select: "SELECT d.id, d.outbox_event_id, d.endpoint_id, e.url, e.secret,
+                        o.event_type, o.payload_json, d.status, d.attempts, d.max_attempts,
+                        d.next_attempt_at, d.last_http_status, d.last_error,
+                        d.locked_by, d.locked_until, d.delivered_at, d.created_at, d.updated_at
+                 FROM webhook_deliveries d
+                 JOIN outbox_events o ON o.id = d.outbox_event_id
+                 JOIN webhook_endpoints e ON e.id = d.endpoint_id",
+        filter: if status_filter.is_some() {
+            "d.status = ?1"
+        } else {
+            ""
+        },
+        filter_arg: status_filter.map(DeliveryStatus::as_str),
+        table: "webhook_deliveries d",
+        id: "d.id",
+        order: "d.created_at, d.id",
+    }
+    .fetch(conn, page, row_to_delivery, |d| d.id.clone())
+}
+
+fn delivery_status_in_tx(tx: &Transaction<'_>, delivery_id: &str) -> Result<String, LedgerError> {
+    tx.query_row(
+        "SELECT status FROM webhook_deliveries WHERE id = ?1",
+        params![delivery_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(map_sqlite_err)?
+    .ok_or_else(|| LedgerError::DeliveryNotFound(delivery_id.to_string()))
+}
+
+fn lease_lost_error(
+    tx: &Transaction<'_>,
+    delivery_id: &str,
+    worker_id: &str,
+    attempt: u32,
+) -> Result<LedgerError, LedgerError> {
+    Ok(LedgerError::InvalidDeliveryState {
+        delivery_id: delivery_id.to_string(),
+        status: delivery_status_in_tx(tx, delivery_id)?,
+        expected: format!("in_flight with attempt {attempt} leased by {worker_id}"),
+    })
+}
+
 #[derive(Default)]
-struct AccountDelta {
-    posted_delta: i64,
-    pending_inc_delta: i64,
-    pending_dec_delta: i64,
+pub(crate) struct AccountDelta {
+    pub(crate) posted_delta: i64,
+    pub(crate) pending_inc_delta: i64,
+    pub(crate) pending_dec_delta: i64,
 }
 
 #[derive(Serialize)]
-struct PostEntryHashPayload<'a> {
+pub(crate) struct PostEntryHashPayload<'a> {
     description: &'a str,
     external_ref: Option<&'a str>,
     postings: &'a [PostingInput],
     pending: bool,
+    // Left out when unset, so that keys stored before expiry existed still match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<DateTime<Utc>>,
     fx_quote: Option<&'a FxQuote>,
     metadata: &'a BTreeMap<String, String>,
 }
 
 impl<'a> PostEntryHashPayload<'a> {
-    fn from_request(req: &'a PostEntryRequest) -> Self {
+    pub(crate) fn from_request(req: &'a PostEntryRequest) -> Self {
         Self {
             description: &req.description,
             external_ref: req.external_ref.as_deref(),
             postings: &req.postings,
             pending: req.pending,
+            expires_at: req.expires_at,
             fx_quote: req.fx_quote.as_ref(),
             metadata: &req.metadata,
         }
     }
 }
 
-fn apply_delta_and_check_constraints(
+pub(crate) fn apply_delta_and_check_constraints(
     acct: &mut Account,
     delta: &AccountDelta,
 ) -> Result<(), LedgerError> {
@@ -1578,7 +1892,7 @@ fn apply_delta_and_check_constraints(
     Ok(())
 }
 
-fn verify_expected_versions(
+pub(crate) fn verify_expected_versions(
     accounts: &BTreeMap<String, Account>,
     expected: &BTreeMap<String, u64>,
 ) -> Result<(), LedgerError> {
@@ -1670,18 +1984,23 @@ fn insert_entry_and_postings_in_tx(
     fx_quote: Option<&FxQuote>,
     metadata: &BTreeMap<String, String>,
     postings_in: &[PostingInput],
+    expires_at: Option<DateTime<Utc>>,
     now: &DateTime<Utc>,
 ) -> Result<JournalEntry, LedgerError> {
     let entry_id = format!("je_{}", Uuid::new_v4().simple());
     let now_s = fmt_ts(now);
-    let fx_quote_json = fx_quote.map(serde_json::to_string).transpose().map_err(map_json_err)?;
+    let fx_quote_json = fx_quote
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(map_json_err)?;
     let metadata_json = serde_json::to_string(metadata).map_err(map_json_err)?;
 
     tx.execute(
         "INSERT INTO journal_entries (
             id, status, description, external_ref, reverses_entry_id,
-            settled_entry_id, fx_quote_json, metadata_json, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?8)",
+            settled_entry_id, fx_quote_json, metadata_json, created_at, updated_at,
+            expires_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?8, ?9)",
         params![
             entry_id,
             status.as_str(),
@@ -1691,6 +2010,7 @@ fn insert_entry_and_postings_in_tx(
             fx_quote_json,
             metadata_json,
             now_s,
+            expires_at.as_ref().map(fmt_ts),
         ],
     )
     .map_err(map_sqlite_err)?;
@@ -1737,6 +2057,8 @@ fn insert_entry_and_postings_in_tx(
         external_ref: external_ref.map(str::to_string),
         reverses_entry_id: reverses_entry_id.map(str::to_string),
         settled_entry_id: None,
+        void_reason: None,
+        expires_at,
         fx_quote: fx_quote.cloned(),
         metadata: metadata.clone(),
         postings,
@@ -1745,11 +2067,62 @@ fn insert_entry_and_postings_in_tx(
     })
 }
 
+/// Voids the open `hold` and gives back everything it reserved, even on frozen accounts. The caller
+/// must have read `hold` in `tx` and seen that it is pending.
+fn release_hold_in_tx(
+    tx: &Transaction<'_>,
+    mut hold: JournalEntry,
+    reason: &str,
+    event_type: &str,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> Result<(JournalEntry, BTreeMap<String, u64>), LedgerError> {
+    let now_s = fmt_ts(&now);
+    let mut accounts: BTreeMap<String, Account> = BTreeMap::new();
+    for p in &hold.postings {
+        if !accounts.contains_key(&p.account_id) {
+            accounts.insert(p.account_id.clone(), load_account_in_tx(tx, &p.account_id)?);
+        }
+        let acct = accounts
+            .get_mut(&p.account_id)
+            .ok_or_else(|| LedgerError::AccountNotFound(p.account_id.clone()))?;
+        let nd = normal_delta(acct.account_type, p.direction, p.amount)?;
+        let pending = if nd >= 0 {
+            &mut acct.pending_increase
+        } else {
+            &mut acct.pending_decrease
+        };
+        *pending = pending
+            .checked_sub(p.amount)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+    }
+    let mut new_versions = BTreeMap::new();
+    for (aid, acct) in &mut accounts {
+        update_account_in_tx(tx, acct, &now_s)?;
+        new_versions.insert(aid.clone(), acct.version);
+    }
+
+    tx.execute(
+        "UPDATE journal_entries SET status = 'voided', void_reason = ?1, updated_at = ?2
+         WHERE id = ?3 AND status = 'pending'",
+        params![reason, now_s, hold.id],
+    )
+    .map_err(map_sqlite_err)?;
+    hold.status = EntryStatus::Voided;
+    hold.void_reason = Some(reason.to_string());
+    hold.updated_at = now;
+
+    append_audit_in_tx(tx, event_type, actor, "journal_entry", &hold.id, &hold)?;
+    emit_outbox_in_tx(tx, event_type, &hold.id, &hold)?;
+    Ok((hold, new_versions))
+}
+
 fn load_entry_in_tx(tx: &Transaction<'_>, entry_id: &str) -> Result<JournalEntry, LedgerError> {
     let mut entry = tx
         .query_row(
             "SELECT id, status, description, external_ref, reverses_entry_id,
-                    settled_entry_id, fx_quote_json, metadata_json, created_at, updated_at
+                    settled_entry_id, fx_quote_json, metadata_json, created_at, updated_at,
+                    void_reason, expires_at
              FROM journal_entries WHERE id = ?1",
             params![entry_id],
             row_to_entry_header,
@@ -1757,7 +2130,11 @@ fn load_entry_in_tx(tx: &Transaction<'_>, entry_id: &str) -> Result<JournalEntry
         .optional()
         .map_err(map_sqlite_err)?
         .ok_or_else(|| LedgerError::EntryNotFound(entry_id.to_string()))?;
+    entry.postings = load_postings_in_tx(tx, entry_id)?;
+    Ok(entry)
+}
 
+fn load_postings_in_tx(tx: &Transaction<'_>, entry_id: &str) -> Result<Vec<Posting>, LedgerError> {
     let mut stmt = tx
         .prepare(
             "SELECT id, entry_id, ordinal, account_id, direction, amount, currency, memo, created_at
@@ -1771,15 +2148,14 @@ fn load_entry_in_tx(tx: &Transaction<'_>, entry_id: &str) -> Result<JournalEntry
     for row in rows {
         postings.push(row.map_err(map_sqlite_err)?);
     }
-    entry.postings = postings;
-    Ok(entry)
+    Ok(postings)
 }
 
 fn check_idempotency_in_tx(
     tx: &Transaction<'_>,
     scope: &str,
     key: &str,
-    req_hash: &str,
+    accepted_hashes: &[&str],
 ) -> Result<Option<PostEntryResult>, LedgerError> {
     let existing: Option<(String, String)> = tx
         .query_row(
@@ -1795,7 +2171,7 @@ fn check_idempotency_in_tx(
         return Ok(None);
     };
 
-    if stored_hash != req_hash {
+    if !accepted_hashes.contains(&stored_hash.as_str()) {
         return Err(LedgerError::IdempotencyConflict {
             key: key.to_string(),
             scope: scope.to_string(),
@@ -1930,8 +2306,7 @@ fn emit_outbox_in_tx<T: Serialize>(
         let event_types: Vec<String> =
             serde_json::from_str(&event_types_json).map_err(map_json_err)?;
         if active != 0
-            && (event_types.is_empty()
-                || event_types.iter().any(|t| t == "*" || t == event_type))
+            && (event_types.is_empty() || event_types.iter().any(|t| t == "*" || t == event_type))
         {
             endpoint_ids.push(ep_id);
         }
@@ -1944,13 +2319,50 @@ fn emit_outbox_in_tx<T: Serialize>(
             "INSERT INTO webhook_deliveries (
                 id, outbox_event_id, endpoint_id, status, attempts, max_attempts,
                 next_attempt_at, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, 'pending', 0, 5, ?4, ?4, ?4)",
-            params![delivery_id, event_id, ep_id, now_s],
+            ) VALUES (?1, ?2, ?3, 'pending', 0, ?5, ?4, ?4, ?4)",
+            params![delivery_id, event_id, ep_id, now_s, DELIVERY_MAX_ATTEMPTS],
         )
         .map_err(map_sqlite_err)?;
     }
 
     Ok(event_id)
+}
+
+fn row_to_currency(row: &Row<'_>) -> rusqlite::Result<Currency> {
+    let created_s: String = row.get(3)?;
+    Ok(Currency {
+        code: row.get(0)?,
+        exponent: row.get(1)?,
+        name: row.get(2)?,
+        created_at: parse_ts(&created_s).map_err(to_from_sql_err)?,
+    })
+}
+
+fn row_to_audit_record(row: &Row<'_>) -> rusqlite::Result<AuditRecord> {
+    Ok(AuditRecord {
+        seq: row.get(0)?,
+        timestamp: row.get(1)?,
+        event_type: row.get(2)?,
+        actor: row.get(3)?,
+        entity_type: row.get(4)?,
+        entity_id: row.get(5)?,
+        payload_json: row.get(6)?,
+        prev_hash: row.get(7)?,
+        entry_hash: row.get(8)?,
+    })
+}
+
+fn row_to_webhook(row: &Row<'_>) -> rusqlite::Result<WebhookEndpoint> {
+    let event_types_json: String = row.get(3)?;
+    let created_s: String = row.get(5)?;
+    Ok(WebhookEndpoint {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        secret: row.get(2)?,
+        event_types: serde_json::from_str(&event_types_json).map_err(to_from_sql_err)?,
+        active: row.get::<_, i32>(4)? != 0,
+        created_at: parse_ts(&created_s).map_err(to_from_sql_err)?,
+    })
 }
 
 fn row_to_account(row: &Row<'_>) -> rusqlite::Result<Account> {
@@ -1989,6 +2401,7 @@ fn row_to_entry_header(row: &Row<'_>) -> rusqlite::Result<JournalEntry> {
     let metadata_json: String = row.get(7)?;
     let created_s: String = row.get(8)?;
     let updated_s: String = row.get(9)?;
+    let expires_s: Option<String> = row.get(11)?;
     let status = EntryStatus::parse(&status_s).map_err(to_from_sql_err)?;
     let fx_quote: Option<FxQuote> = fx_quote_json
         .as_deref()
@@ -2004,6 +2417,12 @@ fn row_to_entry_header(row: &Row<'_>) -> rusqlite::Result<JournalEntry> {
         external_ref: row.get(3)?,
         reverses_entry_id: row.get(4)?,
         settled_entry_id: row.get(5)?,
+        void_reason: row.get(10)?,
+        expires_at: expires_s
+            .as_deref()
+            .map(parse_ts)
+            .transpose()
+            .map_err(to_from_sql_err)?,
         fx_quote,
         metadata,
         postings: Vec::new(),
@@ -2025,6 +2444,14 @@ fn row_to_posting(row: &Row<'_>) -> rusqlite::Result<Posting> {
         currency: row.get(6)?,
         memo: row.get(7)?,
         created_at: parse_ts(&created_s).map_err(to_from_sql_err)?,
+    })
+}
+
+fn row_to_account_posting(row: &Row<'_>) -> rusqlite::Result<AccountPosting> {
+    let status_s: String = row.get(9)?;
+    Ok(AccountPosting {
+        posting: row_to_posting(row)?,
+        entry_status: EntryStatus::parse(&status_s).map_err(to_from_sql_err)?,
     })
 }
 
@@ -2065,11 +2492,11 @@ fn row_to_delivery(row: &Row<'_>) -> rusqlite::Result<WebhookDelivery> {
     })
 }
 
-fn fmt_ts(ts: &DateTime<Utc>) -> String {
+pub(crate) fn fmt_ts(ts: &DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-fn parse_ts(s: &str) -> Result<DateTime<Utc>, LedgerError> {
+pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, LedgerError> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| LedgerError::Storage(format!("invalid timestamp '{s}': {e}")))
@@ -2083,14 +2510,14 @@ fn is_busy_error(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn map_sqlite_err(err: rusqlite::Error) -> LedgerError {
+pub(crate) fn map_sqlite_err(err: rusqlite::Error) -> LedgerError {
     if is_busy_error(&err) {
         return LedgerError::SerializationFailure(err.to_string());
     }
     LedgerError::Storage(err.to_string())
 }
 
-fn map_json_err(err: serde_json::Error) -> LedgerError {
+pub(crate) fn map_json_err(err: serde_json::Error) -> LedgerError {
     LedgerError::Storage(format!("json error: {err}"))
 }
 

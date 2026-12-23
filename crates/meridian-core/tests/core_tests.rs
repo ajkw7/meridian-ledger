@@ -3,8 +3,8 @@
 use chrono::Utc;
 use meridian_core::{
     AuditRecord, Direction, GENESIS_HASH, LedgerError, PostingInput, canonical_request_hash,
-    compute_audit_hash, sign_webhook_payload, validate_postings_balanced, verify_audit_chain,
-    verify_webhook_signature,
+    check_webhook_target, compute_audit_hash, sign_webhook_payload, validate_postings_balanced,
+    validate_webhook_url, verify_audit_chain, verify_webhook_signature,
 };
 use serde_json::json;
 
@@ -166,7 +166,13 @@ fn webhook_hmac_signing_and_verification() {
     let body = br#"{"event":"entry.posted"}"#;
     let sig = sign_webhook_payload("whsec_test", now, body).unwrap();
     assert!(verify_webhook_signature("whsec_test", &sig, body, now, 300));
-    assert!(!verify_webhook_signature("wrong_secret", &sig, body, now, 300));
+    assert!(!verify_webhook_signature(
+        "wrong_secret",
+        &sig,
+        body,
+        now,
+        300
+    ));
     assert!(!verify_webhook_signature(
         "whsec_test",
         &sig,
@@ -181,4 +187,42 @@ fn webhook_hmac_signing_and_verification() {
         now + 600,
         300
     ));
+}
+
+#[test]
+fn internal_webhook_targets_are_rejected() {
+    let check = |url: &str| check_webhook_target(&validate_webhook_url(url).unwrap());
+    for internal in [
+        "http://127.0.0.1/",
+        "http://127.1/",
+        "http://2130706433/",
+        "http://0x7f.0.0.1/",
+        "http://localhost:9000/",
+        "http://LOCALHOST./",
+        "http://db.localhost/",
+        "http://0.0.0.0/",
+        "http://10.1.2.3/",
+        "http://172.16.0.1/",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.64.0.1/",
+        "http://[::]/",
+        "http://[::1]/",
+        "http://[::ffff:10.0.0.1]/",
+        "http://[64:ff9b::7f00:1]/",
+        "http://[2002:7f00:1::]/",
+        "http://[fd00::1]/",
+        "http://[fe80::1]/",
+    ] {
+        assert!(check(internal).is_err(), "{internal} should be blocked");
+    }
+    for public in [
+        "https://example.com/hook",
+        "https://8.8.8.8/",
+        "https://172.32.0.1/",
+        "https://[2606:4700::1111]/",
+        "https://[::ffff:8.8.8.8]/",
+    ] {
+        assert!(check(public).is_ok(), "{public} should be allowed");
+    }
 }

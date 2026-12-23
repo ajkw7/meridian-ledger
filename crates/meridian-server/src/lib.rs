@@ -1,17 +1,20 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use meridian_core::{
     CaptureHoldRequest, CreateAccountRequest, CreateCurrencyRequest, DeliveryStatus,
     ExternalStatementLine, LedgerError, PostEntryRequest, RegisterWebhookRequest,
-    ReverseEntryRequest, VoidHoldRequest, verify_audit_chain,
+    ReverseEntryRequest, VoidHoldRequest, check_webhook_target, validate_webhook_url,
+    verify_audit_chain,
 };
 use meridian_engine::{Reconciler, WebhookDispatcher};
-use meridian_storage::SqliteLedgerStore;
+use meridian_storage::{Page, PageRequest, SqliteLedgerStore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
@@ -21,9 +24,36 @@ pub struct AppState {
     pub dispatcher: Arc<WebhookDispatcher>,
 }
 
+#[derive(Clone, Default)]
+pub struct ServerConfig {
+    /// When set, every `/v1` request must carry `Authorization: Bearer <token>`.
+    pub auth_token: Option<String>,
+    /// Accept webhook URLs that point to loopback, private or link-local addresses.
+    pub allow_internal_webhooks: bool,
+}
+
+impl ServerConfig {
+    /// Refuses to serve without a token on anything but loopback.
+    pub fn check_bind(&self, addrs: &[SocketAddr]) -> Result<(), LedgerError> {
+        match addrs.iter().find(|a| !a.ip().is_loopback()) {
+            Some(addr) if self.auth_token.is_none() => Err(LedgerError::InvalidInput(format!(
+                "binding to non-loopback address {addr} requires an auth token"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    build_router_with_config(state, ServerConfig::default())
+}
+
+pub fn build_router_with_config(state: AppState, config: ServerConfig) -> Router {
+    let ServerConfig {
+        auth_token,
+        allow_internal_webhooks,
+    } = config;
+    let api = Router::new()
         .route("/v1/currencies", post(create_currency).get(list_currencies))
         .route("/v1/accounts", post(create_account).get(list_accounts))
         .route("/v1/accounts/{id}", get(get_account))
@@ -33,20 +63,63 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/entries", post(post_entry))
         .route("/v1/entries/{id}", get(get_entry))
         .route("/v1/entries/{id}/reverse", post(reverse_entry))
+        .route("/v1/holds", get(list_open_holds))
         .route("/v1/holds/{id}/capture", post(capture_hold))
         .route("/v1/holds/{id}/void", post(void_hold))
         .route("/v1/trial-balance", get(get_trial_balance))
         .route("/v1/audit", get(list_audit))
         .route("/v1/audit/verify", get(verify_audit))
-        .route("/v1/webhooks", post(register_webhook).get(list_webhooks))
-        .route("/v1/webhooks/deliveries", get(list_deliveries))
         .route(
-            "/v1/webhooks/deliveries/{id}/replay",
-            post(replay_delivery),
+            "/v1/webhooks",
+            post(move |state, body| register_webhook(state, body, allow_internal_webhooks))
+                .get(list_webhooks),
         )
+        .route("/v1/webhooks/{id}/disable", post(disable_webhook))
+        .route("/v1/webhooks/{id}/enable", post(enable_webhook))
+        .route("/v1/webhooks/deliveries", get(list_deliveries))
+        .route("/v1/webhooks/deliveries/{id}/replay", post(replay_delivery))
         .route("/v1/reconcile", post(reconcile))
         .route("/v1/reconcile/external", post(reconcile_external))
-        .with_state(state)
+        .with_state(state);
+    let api = match auth_token {
+        Some(token) => api.route_layer(middleware::from_fn_with_state(
+            Arc::<str>::from(token),
+            require_bearer_token,
+        )),
+        None => api,
+    };
+    api.route("/health", get(health))
+}
+
+async fn require_bearer_token(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
+    let authorized = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .is_some_and(|(scheme, given)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(given.trim().as_bytes(), token.as_bytes())
+        });
+    if authorized {
+        return next.run(req).await;
+    }
+    let body = ErrorEnvelope {
+        error: ErrorBody {
+            code: "unauthorized",
+            message: "missing or invalid bearer token".to_string(),
+        },
+    };
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(body),
+    )
+        .into_response()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[derive(Debug)]
@@ -81,10 +154,13 @@ impl IntoResponse for ApiError {
             | LedgerError::EntryNotFound(_)
             | LedgerError::WebhookNotFound(_)
             | LedgerError::DeliveryNotFound(_) => StatusCode::NOT_FOUND,
-            LedgerError::VersionConflict { .. }
+            LedgerError::DuplicateAccountCode(_)
+            | LedgerError::VersionConflict { .. }
             | LedgerError::IdempotencyConflict { .. }
             | LedgerError::AlreadyReversed(_)
-            | LedgerError::InvalidHoldState { .. } => StatusCode::CONFLICT,
+            | LedgerError::InvalidHoldState { .. }
+            | LedgerError::HoldExpired { .. }
+            | LedgerError::InvalidDeliveryState { .. } => StatusCode::CONFLICT,
             LedgerError::AccountFrozen(_)
             | LedgerError::InsufficientFunds { .. }
             | LedgerError::BalanceLimitExceeded { .. } => StatusCode::UNPROCESSABLE_ENTITY,
@@ -105,6 +181,18 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// A list as a bare JSON array. When more items follow, `X-Next-Cursor` holds the `after` value
+/// that continues it.
+fn page_response<T: Serialize>(page: Page<T>) -> Result<Response, ApiError> {
+    let mut resp = Json(page.items).into_response();
+    if let Some(next) = page.next {
+        let value = HeaderValue::from_str(&next)
+            .map_err(|e| LedgerError::Storage(format!("invalid page cursor: {e}")))?;
+        resp.headers_mut().insert("X-Next-Cursor", value);
+    }
+    Ok(resp)
+}
+
 async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
@@ -117,9 +205,11 @@ async fn create_currency(
     Ok((StatusCode::CREATED, Json(curr)))
 }
 
-async fn list_currencies(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let list = state.store.list_currencies()?;
-    Ok(Json(list))
+async fn list_currencies(
+    State(state): State<AppState>,
+    Query(page): Query<PageRequest>,
+) -> Result<Response, ApiError> {
+    page_response(state.store.currencies_page(&page)?)
 }
 
 async fn create_account(
@@ -130,9 +220,11 @@ async fn create_account(
     Ok((StatusCode::CREATED, Json(acct)))
 }
 
-async fn list_accounts(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let list = state.store.list_accounts()?;
-    Ok(Json(list))
+async fn list_accounts(
+    State(state): State<AppState>,
+    Query(page): Query<PageRequest>,
+) -> Result<Response, ApiError> {
+    page_response(state.store.accounts_page(&page)?)
 }
 
 async fn get_account(
@@ -162,9 +254,9 @@ async fn unfreeze_account(
 async fn list_account_postings(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let postings = state.store.list_postings_for_account(&id)?;
-    Ok(Json(postings))
+    Query(page): Query<PageRequest>,
+) -> Result<Response, ApiError> {
+    page_response(state.store.account_postings_page(&id, &page)?)
 }
 
 fn header_idempotency_key(headers: &HeaderMap) -> Option<String> {
@@ -253,6 +345,13 @@ async fn reverse_entry(
             .insert("X-Idempotent-Replay", HeaderValue::from_static("true"));
     }
     Ok(resp)
+}
+
+async fn list_open_holds(
+    State(state): State<AppState>,
+    Query(page): Query<PageRequest>,
+) -> Result<Response, ApiError> {
+    page_response(state.store.open_holds_page(&page)?)
 }
 
 #[derive(Deserialize)]
@@ -347,9 +446,11 @@ async fn get_trial_balance(State(state): State<AppState>) -> Result<impl IntoRes
     Ok(Json(report.trial_balance))
 }
 
-async fn list_audit(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let records = state.store.list_audit_records()?;
-    Ok(Json(records))
+async fn list_audit(
+    State(state): State<AppState>,
+    Query(page): Query<PageRequest>,
+) -> Result<Response, ApiError> {
+    page_response(state.store.audit_records_page(&page)?)
 }
 
 async fn verify_audit(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
@@ -361,14 +462,36 @@ async fn verify_audit(State(state): State<AppState>) -> Result<impl IntoResponse
 async fn register_webhook(
     State(state): State<AppState>,
     Json(req): Json<RegisterWebhookRequest>,
+    allow_internal: bool,
 ) -> Result<impl IntoResponse, ApiError> {
+    if !allow_internal {
+        check_webhook_target(&validate_webhook_url(req.url.trim())?)?;
+    }
     let ep = state.store.register_webhook(&req)?;
     Ok((StatusCode::CREATED, Json(ep)))
 }
 
-async fn list_webhooks(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let list = state.store.list_webhooks()?;
-    Ok(Json(list))
+async fn list_webhooks(
+    State(state): State<AppState>,
+    Query(page): Query<PageRequest>,
+) -> Result<Response, ApiError> {
+    page_response(state.store.webhooks_page(&page)?)
+}
+
+async fn disable_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ep = state.store.set_webhook_active(&id, false, "api")?;
+    Ok(Json(ep))
+}
+
+async fn enable_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ep = state.store.set_webhook_active(&id, true, "api")?;
+    Ok(Json(ep))
 }
 
 #[derive(Deserialize)]
@@ -379,14 +502,14 @@ struct DeliveryQuery {
 async fn list_deliveries(
     State(state): State<AppState>,
     Query(query): Query<DeliveryQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+    Query(page): Query<PageRequest>,
+) -> Result<Response, ApiError> {
     let filter = query
         .status
         .as_deref()
         .map(DeliveryStatus::parse)
         .transpose()?;
-    let list = state.store.list_deliveries(filter)?;
-    Ok(Json(list))
+    page_response(state.store.deliveries_page(filter, &page)?)
 }
 
 async fn replay_delivery(

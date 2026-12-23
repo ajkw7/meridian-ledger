@@ -60,6 +60,11 @@ pub struct ReconciliationReport {
     pub reclaimed_leases: usize,
 }
 
+/// One line of an external statement for a ledger account.
+///
+/// `amount` is a strictly positive magnitude, like a posting amount. `direction` is the side the
+/// line falls on in *this ledger's* books, not the counterparty's: money arriving in an asset
+/// account is a debit, even though the bank's own statement calls it a credit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExternalStatementLine {
     pub external_ref: String,
@@ -78,6 +83,8 @@ pub enum ExternalReconStatus {
     AmountMismatch,
 }
 
+/// Net result for one (reference, currency). Amounts are signed by the account's normal balance:
+/// positive increases the account, negative decreases it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExternalReconciliationItem {
     pub status: ExternalReconStatus,

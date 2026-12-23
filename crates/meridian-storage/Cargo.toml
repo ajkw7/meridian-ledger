@@ -4,16 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+postgres = ["dep:sqlx-core", "dep:sqlx-postgres", "dep:tokio"]
+
 [dependencies]
 chrono.workspace = true
 meridian-core.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx-core = { workspace = true, optional = true }
+sqlx-postgres = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

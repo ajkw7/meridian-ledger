@@ -240,6 +240,15 @@ pub struct Posting {
     pub created_at: DateTime<Utc>,
 }
 
+/// A posting as listed on its account, with the status of its journal entry: only `posted` amounts
+/// count towards the posted balance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountPosting {
+    #[serde(flatten)]
+    pub posting: Posting,
+    pub entry_status: EntryStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PostEntryRequest {
     #[serde(default)]
@@ -250,6 +259,9 @@ pub struct PostEntryRequest {
     pub postings: Vec<PostingInput>,
     #[serde(default)]
     pub pending: bool,
+    /// When a hold (`pending`) lapses. Without it the hold stays open until captured or voided.
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub expected_versions: BTreeMap<String, u64>,
     #[serde(default)]
@@ -272,6 +284,12 @@ pub struct JournalEntry {
     pub external_ref: Option<String>,
     pub reverses_entry_id: Option<String>,
     pub settled_entry_id: Option<String>,
+    /// Why a hold was voided. Holds voided before schema version 2 have no stored reason.
+    #[serde(default)]
+    pub void_reason: Option<String>,
+    /// From this moment the hold can no longer be captured.
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
     pub fx_quote: Option<FxQuote>,
     pub metadata: BTreeMap<String, String>,
     pub postings: Vec<Posting>,
@@ -385,4 +403,104 @@ pub fn validate_postings_balanced(
     }
 
     Ok(balanced)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_account_type() -> AccountType {
+        match kani::any::<u8>() % 5 {
+            0 => AccountType::Asset,
+            1 => AccountType::Liability,
+            2 => AccountType::Equity,
+            3 => AccountType::Revenue,
+            _ => AccountType::Expense,
+        }
+    }
+
+    fn any_direction() -> Direction {
+        if kani::any::<bool>() {
+            Direction::Debit
+        } else {
+            Direction::Credit
+        }
+    }
+
+    #[kani::proof]
+    fn proof_normal_delta_rejects_non_positive_and_is_antisymmetric() {
+        let acct = any_account_type();
+        let dir = any_direction();
+        let amount: i64 = kani::any();
+        let d1 = normal_delta(acct, dir, amount);
+        let d2 = normal_delta(acct, dir.opposite(), amount);
+        if amount <= 0 {
+            assert!(d1.is_err());
+            assert!(d2.is_err());
+        } else if let (Ok(v1), Ok(v2)) = (d1, d2) {
+            assert_eq!(v1.checked_add(v2), Some(0));
+        } else {
+            panic!("positive amount must not fail normal_delta");
+        }
+    }
+
+    #[kani::proof]
+    fn proof_double_entry_zero_sum() {
+        let a1 = any_account_type();
+        let a2 = any_account_type();
+        kani::assume(a1.is_debit_normal() == a2.is_debit_normal());
+        let amount: i64 = kani::any();
+        kani::assume(amount > 0);
+        let debit = normal_delta(a1, Direction::Debit, amount);
+        let credit = normal_delta(a2, Direction::Credit, amount);
+        if let (Ok(d), Ok(c)) = (debit, credit) {
+            assert_eq!(d.checked_add(c), Some(0));
+        } else {
+            panic!("positive double-entry deltas must succeed");
+        }
+    }
+
+    #[kani::proof]
+    fn proof_available_balance_matches_checked_sub() {
+        let posted_balance: i64 = kani::any();
+        let pending_decrease: i64 = kani::any();
+        let acct = Account {
+            id: String::new(),
+            code: String::new(),
+            name: String::new(),
+            account_type: AccountType::Asset,
+            currency: String::new(),
+            allow_negative: false,
+            min_balance: None,
+            max_balance: None,
+            frozen: false,
+            posted_balance,
+            pending_increase: 0,
+            pending_decrease,
+            version: 0,
+            metadata: BTreeMap::new(),
+            created_at: DateTime::UNIX_EPOCH,
+            updated_at: DateTime::UNIX_EPOCH,
+        };
+        assert_eq!(
+            acct.available_balance().ok(),
+            posted_balance.checked_sub(pending_decrease)
+        );
+    }
+
+    #[kani::proof]
+    fn proof_validate_currency_code_invariants() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if let Ok(code) = validate_currency_code(s) {
+                assert!((3..=8).contains(&code.len()));
+                assert!(
+                    code.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                );
+            }
+        }
+    }
 }
