@@ -8,6 +8,10 @@ license.workspace = true
 name = "meridian"
 path = "src/main.rs"
 
+[features]
+default = []
+postgres = ["meridian-storage/postgres", "meridian-engine/postgres", "meridian-server/postgres"]
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true

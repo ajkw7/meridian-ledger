@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -10,6 +11,9 @@ pub enum LedgerError {
 
     #[error("account not found: {0}")]
     AccountNotFound(String),
+
+    #[error("account code already exists: {0}")]
+    DuplicateAccountCode(String),
 
     #[error("account is frozen: {0}")]
     AccountFrozen(String),
@@ -71,6 +75,12 @@ pub enum LedgerError {
     #[error("invalid hold state for entry {entry_id}: status is {status}")]
     InvalidHoldState { entry_id: String, status: String },
 
+    #[error("hold {entry_id} expired at {expires_at}")]
+    HoldExpired {
+        entry_id: String,
+        expires_at: DateTime<Utc>,
+    },
+
     #[error(
         "invalid capture amount for hold {entry_id}: requested={requested}, original={original}"
     )]
@@ -92,6 +102,13 @@ pub enum LedgerError {
     #[error("webhook delivery not found: {0}")]
     DeliveryNotFound(String),
 
+    #[error("webhook delivery {delivery_id} is {status}, expected {expected}")]
+    InvalidDeliveryState {
+        delivery_id: String,
+        status: String,
+        expected: String,
+    },
+
     #[error("storage error: {0}")]
     Storage(String),
 
@@ -109,6 +126,7 @@ impl LedgerError {
             Self::InvalidInput(_) => "invalid_input",
             Self::CurrencyNotFound(_) => "currency_not_found",
             Self::AccountNotFound(_) => "account_not_found",
+            Self::DuplicateAccountCode(_) => "duplicate_account_code",
             Self::AccountFrozen(_) => "account_frozen",
             Self::CurrencyMismatch { .. } => "currency_mismatch",
             Self::UnbalancedEntry { .. } => "unbalanced_entry",
@@ -119,11 +137,13 @@ impl LedgerError {
             Self::EntryNotFound(_) => "entry_not_found",
             Self::AlreadyReversed(_) => "already_reversed",
             Self::InvalidHoldState { .. } => "invalid_hold_state",
+            Self::HoldExpired { .. } => "hold_expired",
             Self::InvalidCaptureAmount { .. } => "invalid_capture_amount",
             Self::SerializationFailure(_) => "serialization_failure",
             Self::FaultInjected(_) => "fault_injected",
             Self::WebhookNotFound(_) => "webhook_not_found",
             Self::DeliveryNotFound(_) => "delivery_not_found",
+            Self::InvalidDeliveryState { .. } => "invalid_delivery_state",
             Self::Storage(_) => "storage_error",
             Self::ArithmeticOverflow => "arithmetic_overflow",
         }

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+postgres = ["meridian-storage/postgres", "meridian-engine/postgres"]
+
 [dependencies]
 axum.workspace = true
 meridian-core.workspace = true

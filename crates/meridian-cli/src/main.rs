@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,13 +7,13 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use meridian_core::{
     AccountType, CaptureHoldRequest, CreateAccountRequest, CreateCurrencyRequest, Direction,
-    FaultInjector, FxQuote, PostEntryRequest, PostingInput, ReverseEntryRequest,
+    FaultInjector, FxQuote, LedgerError, PostEntryRequest, PostingInput, ReverseEntryRequest,
     verify_audit_chain,
 };
 use meridian_engine::{
-    ChaosConfig, Reconciler, ReqwestTransport, WebhookDispatcher, run_chaos_campaign,
+    ChaosConfig, HoldExpirer, Reconciler, ReqwestTransport, WebhookDispatcher, run_chaos_campaign,
 };
-use meridian_server::{AppState, build_router};
+use meridian_server::{AppState, ServerConfig, build_router_with_config};
 use meridian_storage::SqliteLedgerStore;
 
 #[derive(Parser)]
@@ -23,33 +23,76 @@ struct Cli {
     command: Commands,
 }
 
+/// The existing ledger a command reads.
+#[derive(clap::Args)]
+struct LedgerSource {
+    /// SQLite ledger file [default: meridian.db]
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// PostgreSQL ledger. Without this and --db, MERIDIAN_DATABASE_URL is used if it is set.
+    // The variable is read in `postgres_url`: declared here, it would look like the flag and clash
+    // with an explicit --db.
+    #[cfg(feature = "postgres")]
+    #[arg(long, conflicts_with = "db")]
+    database_url: Option<String>,
+}
+
+impl LedgerSource {
+    fn open_sqlite(&self) -> Result<SqliteLedgerStore, LedgerError> {
+        SqliteLedgerStore::open_existing(self.db.as_deref().unwrap_or(Path::new("meridian.db")))
+    }
+
+    #[cfg(feature = "postgres")]
+    fn postgres_url(&self) -> Option<String> {
+        if self.db.is_some() {
+            return None;
+        }
+        let from_env = || std::env::var("MERIDIAN_DATABASE_URL").ok();
+        self.database_url
+            .clone()
+            .or_else(|| from_env().filter(|url| !url.is_empty()))
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the HTTP/JSON ledger server and background webhook dispatcher.
+    /// Start the HTTP/JSON ledger server and background webhook dispatcher and hold expiry.
+    ///
+    /// Set MERIDIAN_AUTH_TOKEN to require `Authorization: Bearer <token>`. A token is mandatory
+    /// when binding to a non-loopback address.
     Serve {
         #[arg(long, default_value = "meridian.db")]
         db: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(1..))]
         webhook_interval_ms: u64,
+        /// How often to release the funds of expired holds.
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(1..))]
+        hold_expiry_interval_ms: u64,
+        /// Allow webhooks to loopback, private and link-local addresses.
+        #[arg(long)]
+        allow_internal_webhooks: bool,
     },
     /// Run an end-to-end multi-currency, hold/capture, reversal, and audit demo.
     Demo {
         #[arg(long, default_value = "meridian-demo.db")]
         db: PathBuf,
+        /// Delete and replace the database file if it already exists.
+        #[arg(long)]
+        force: bool,
     },
     /// Run internal reconciliation and exit non-zero if critical discrepancies exist.
     Reconcile {
-        #[arg(long, default_value = "meridian.db")]
-        db: PathBuf,
+        #[command(flatten)]
+        source: LedgerSource,
         #[arg(long)]
         json: bool,
     },
     /// Verify the cryptographic SHA-256 audit hash chain.
     AuditVerify {
-        #[arg(long, default_value = "meridian.db")]
-        db: PathBuf,
+        #[command(flatten)]
+        source: LedgerSource,
     },
     /// Run a concurrent fault-injection chaos campaign and verify reconciliation.
     Chaos {
@@ -64,11 +107,29 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Stream logical replication CDC events from PostgreSQL (`outbox_events` and `audit_log`) as NDJSON.
+    #[cfg(feature = "postgres")]
+    Cdc {
+        #[arg(long, env = "MERIDIAN_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long, default_value = "meridian_cdc_pub")]
+        publication: String,
+        #[arg(long, default_value = "meridian_cdc_slot")]
+        slot: String,
+        #[arg(long, default_value_t = 256)]
+        batch_size: i32,
+        #[arg(long, default_value_t = 250)]
+        poll_interval_ms: u64,
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Commands print their results, some as JSON, to stdout.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -91,10 +152,28 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             db,
             bind,
             webhook_interval_ms,
+            hold_expiry_interval_ms,
+            allow_internal_webhooks,
         } => {
+            let config = ServerConfig {
+                auth_token: std::env::var("MERIDIAN_AUTH_TOKEN")
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty()),
+                allow_internal_webhooks,
+            };
+            let addrs: Vec<_> = tokio::net::lookup_host(&bind).await?.collect();
+            config
+                .check_bind(&addrs)
+                .map_err(|e| format!("{e}; set MERIDIAN_AUTH_TOKEN"))?;
+
             let store = Arc::new(SqliteLedgerStore::open(&db)?);
             let reconciler = Arc::new(Reconciler::new(store.clone()));
-            let transport = Arc::new(ReqwestTransport::new(Duration::from_secs(10))?);
+            let transport = Arc::new(if allow_internal_webhooks {
+                ReqwestTransport::allowing_internal_targets(Duration::from_secs(10))?
+            } else {
+                ReqwestTransport::new(Duration::from_secs(10))?
+            });
             let dispatcher = Arc::new(WebhookDispatcher::new(
                 store.clone(),
                 transport,
@@ -102,10 +181,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             ));
 
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            let disp_handle = tokio::spawn(
-                dispatcher
-                    .clone()
-                    .run_loop(Duration::from_millis(webhook_interval_ms), shutdown_rx),
+            let disp_handle = tokio::spawn(dispatcher.clone().run_loop(
+                Duration::from_millis(webhook_interval_ms),
+                shutdown_rx.clone(),
+            ));
+            let expiry_handle = tokio::spawn(
+                Arc::new(HoldExpirer::new(store.clone()))
+                    .run_loop(Duration::from_millis(hold_expiry_interval_ms), shutdown_rx),
             );
 
             let state = AppState {
@@ -113,18 +195,33 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 reconciler,
                 dispatcher,
             };
-            let app = build_router(state);
-            let listener = tokio::net::TcpListener::bind(&bind).await?;
+            let app = build_router_with_config(state, config);
+            let listener = tokio::net::TcpListener::bind(addrs.as_slice()).await?;
             tracing::info!(addr = %bind, db = %db.display(), "meridian-ledger listening");
 
             axum::serve(listener, app).await?;
             let _ = shutdown_tx.send(true);
             let _ = disp_handle.await;
+            let _ = expiry_handle.await;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Demo { db } => {
+        Commands::Demo { db, force } => {
             if db.exists() {
+                if !force {
+                    return Err(format!(
+                        "{} already exists; pass --force to delete and replace it",
+                        db.display()
+                    )
+                    .into());
+                }
                 std::fs::remove_file(&db)?;
+                for suffix in ["-wal", "-shm"] {
+                    let mut sidecar = db.clone().into_os_string();
+                    sidecar.push(suffix);
+                    if std::fs::exists(&sidecar)? {
+                        std::fs::remove_file(&sidecar)?;
+                    }
+                }
             }
             let store = Arc::new(SqliteLedgerStore::open(&db)?);
             store.create_currency(&CreateCurrencyRequest {
@@ -221,6 +318,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     },
                 ],
                 pending: false,
+                expires_at: None,
                 expected_versions: BTreeMap::new(),
                 fx_quote: None,
                 metadata: BTreeMap::new(),
@@ -266,6 +364,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     },
                 ],
                 pending: false,
+                expires_at: None,
                 expected_versions: BTreeMap::new(),
                 fx_quote: Some(FxQuote {
                     base_currency: "USD".to_string(),
@@ -303,6 +402,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     },
                 ],
                 pending: true,
+                expires_at: None,
                 expected_versions: BTreeMap::new(),
                 fx_quote: None,
                 metadata: BTreeMap::new(),
@@ -332,7 +432,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             println!("=== Meridian Ledger Demo Complete ===");
             println!("DB: {}", db.display());
-            println!("Idempotent replay verified: {}", replay_res.idempotent_replay);
+            println!(
+                "Idempotent replay verified: {}",
+                replay_res.idempotent_replay
+            );
             println!(
                 "Audit chain valid: {} ({} records)",
                 audit_check.valid, audit_check.records_checked
@@ -351,10 +454,22 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Ok(ExitCode::FAILURE)
             }
         }
-        Commands::Reconcile { db, json } => {
-            let store = Arc::new(SqliteLedgerStore::open(&db)?);
-            let reconciler = Reconciler::new(store);
-            let report = reconciler.reconcile_internal(true)?;
+        Commands::Reconcile { source, json } => {
+            #[cfg(feature = "postgres")]
+            let report = if let Some(url) = source.postgres_url() {
+                let store = meridian_storage::PostgresLedgerStore::connect_existing(&url).await?;
+                let reclaimed = store.reclaim_stale_leases().await?;
+                let snapshot = store.read_snapshot().await?;
+                meridian_engine::reconcile_snapshot(snapshot, reclaimed)?
+            } else {
+                let store = Arc::new(source.open_sqlite()?);
+                Reconciler::new(store).reconcile_internal(true)?
+            };
+            #[cfg(not(feature = "postgres"))]
+            let report = {
+                let store = Arc::new(source.open_sqlite()?);
+                Reconciler::new(store).reconcile_internal(true)?
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -368,7 +483,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     report.reclaimed_leases,
                 );
                 for d in &report.discrepancies {
-                    println!("  [{:?}] {:?} ({}): {}", d.severity, d.kind, d.entity_id, d.details);
+                    println!(
+                        "  [{:?}] {:?} ({}): {}",
+                        d.severity, d.kind, d.entity_id, d.details
+                    );
                 }
             }
             if report.healthy {
@@ -377,9 +495,16 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Ok(ExitCode::FAILURE)
             }
         }
-        Commands::AuditVerify { db } => {
-            let store = SqliteLedgerStore::open(&db)?;
-            let records = store.list_audit_records()?;
+        Commands::AuditVerify { source } => {
+            #[cfg(feature = "postgres")]
+            let records = if let Some(url) = source.postgres_url() {
+                let store = meridian_storage::PostgresLedgerStore::connect_existing(&url).await?;
+                store.list_audit_records().await?
+            } else {
+                source.open_sqlite()?.list_audit_records()?
+            };
+            #[cfg(not(feature = "postgres"))]
+            let records = source.open_sqlite()?.list_audit_records()?;
             let res = verify_audit_chain(&records);
             println!("{}", serde_json::to_string_pretty(&res)?);
             if res.valid {
@@ -416,6 +541,45 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             } else {
                 Ok(ExitCode::FAILURE)
             }
+        }
+        #[cfg(feature = "postgres")]
+        Commands::Cdc {
+            database_url,
+            publication,
+            slot,
+            batch_size,
+            poll_interval_ms,
+            once,
+        } => {
+            use std::io::Write;
+
+            use meridian_storage::{CdcConfig, PgCdcConsumer, PostgresLedgerStore};
+            let store = PostgresLedgerStore::connect(&database_url).await?;
+            let config = CdcConfig {
+                publication,
+                slot_name: slot,
+                batch_size,
+                poll_interval: Duration::from_millis(poll_interval_ms),
+            };
+            let mut consumer = PgCdcConsumer::new(store.pool().clone(), config)?;
+            consumer.ensure_publication_and_slot().await?;
+            loop {
+                let batch = consumer.poll_batch().await?;
+                {
+                    let mut out = std::io::stdout().lock();
+                    for event in &batch.events {
+                        writeln!(out, "{}", serde_json::to_string(event)?)?;
+                    }
+                    // A failed write ends the command here, before the batch is acknowledged.
+                    out.flush()?;
+                }
+                consumer.acknowledge(&batch).await?;
+                if once {
+                    break;
+                }
+                tokio::time::sleep(consumer.config().poll_interval).await;
+            }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
