@@ -94,6 +94,8 @@ enum Commands {
         #[command(flatten)]
         source: LedgerSource,
     },
+    /// Prove and verify a balanced multi-currency batch extending GENESIS_HASH with Groth16.
+    ZkDemo,
     /// Run a concurrent fault-injection chaos campaign and verify reconciliation.
     Chaos {
         #[arg(long, default_value_t = 300)]
@@ -136,8 +138,18 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if matches!(cli.command, Commands::ZkDemo) {
+        return match run_zk_demo() {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     // Commands print their results, some as JSON, to stdout.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -147,8 +159,14 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let cli = Cli::parse();
-    match run(cli).await {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
@@ -524,6 +542,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Ok(ExitCode::FAILURE)
             }
         }
+        Commands::ZkDemo => run_zk_demo(),
         Commands::Chaos {
             ops,
             workers,
@@ -598,5 +617,93 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn run_zk_demo() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use std::time::Instant;
+
+    use meridian_core::GENESIS_HASH;
+    use meridian_zk::{
+        BatchWitness, EntryWitness, PostingWitness, build_zk_audit_batch, parse_hash_hex,
+        prove_batch, setup_batch_circuit, verify_batch,
+    };
+
+    let prev_hash = parse_hash_hex(GENESIS_HASH)?;
+    let witness = BatchWitness {
+        prev_hash,
+        start_seq: 1,
+        entries: [
+            EntryWitness {
+                timestamp: *b"2026-12-30T12:00:00Z",
+                actor: *b"zkdemo01",
+                entity_id: *b"je-0000000000001",
+                postings: [
+                    PostingWitness::active(*b"USD", false, 100_000),
+                    PostingWitness::active(*b"USD", true, 100_000),
+                    PostingWitness::inactive(),
+                    PostingWitness::inactive(),
+                ],
+            },
+            EntryWitness {
+                timestamp: *b"2026-12-30T12:00:01Z",
+                actor: *b"zkdemo01",
+                entity_id: *b"je-0000000000002",
+                postings: [
+                    PostingWitness::active(*b"USD", true, 10_000),
+                    PostingWitness::active(*b"USD", false, 10_000),
+                    PostingWitness::active(*b"EUR", true, 9_200),
+                    PostingWitness::active(*b"EUR", false, 9_200),
+                ],
+            },
+        ],
+    };
+
+    let (records, _final_hash) =
+        build_zk_audit_batch(witness.start_seq, &witness.prev_hash, &witness.entries)?;
+    let audit_check = verify_audit_chain(&records);
+
+    // Demo-only deterministic seed; production callers must pass a CSPRNG.
+    let mut rng =
+        <meridian_zk::StdRng as meridian_zk::SeedableRng>::seed_from_u64(0x2026_1230_0000_0001);
+    let setup_start = Instant::now();
+    let (pk, vk) = setup_batch_circuit(&mut rng)?;
+    let setup_ms = setup_start.elapsed().as_millis();
+
+    let prove_start = Instant::now();
+    let (proof, public_inputs) = prove_batch(&pk, &witness, &mut rng)?;
+    let prove_ms = prove_start.elapsed().as_millis();
+
+    let verify_start = Instant::now();
+    let zk_valid = verify_batch(&vk, &public_inputs, &proof)?;
+    let verify_ms = verify_start.elapsed().as_millis();
+
+    println!("=== Meridian Ledger ZK Demo (Groth16 BN254) ===");
+    println!("Constraints: {}", pk.num_constraints);
+    println!("Instance vars: {}", pk.num_instance_variables);
+    println!("Witness vars: {}", pk.num_witness_variables);
+    println!("Proof bytes (compressed): {}", proof.bytes.len());
+    println!("Setup time: {setup_ms} ms");
+    println!("Prove time: {prove_ms} ms");
+    println!("Verify time: {verify_ms} ms");
+    println!(
+        "meridian-core verify_audit_chain: {} ({} records)",
+        audit_check.valid, audit_check.records_checked
+    );
+    println!("meridian-zk verify_batch: {zk_valid}");
+    println!(
+        "prev_hash: {}",
+        meridian_zk::format_hash_hex(&public_inputs.prev_hash)
+    );
+    println!(
+        "new_hash:  {}",
+        meridian_zk::format_hash_hex(&public_inputs.new_hash)
+    );
+    println!("start_seq: {}", public_inputs.start_seq);
+
+    if audit_check.valid && zk_valid {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
     }
 }

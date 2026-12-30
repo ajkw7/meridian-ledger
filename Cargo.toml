@@ -6,6 +6,7 @@ members = [
     "crates/meridian-engine",
     "crates/meridian-server",
     "crates/meridian-cli",
+    "crates/meridian-zk",
 ]
 
 [workspace.package]
@@ -38,6 +39,7 @@ meridian-core = { path = "crates/meridian-core" }
 meridian-storage = { path = "crates/meridian-storage" }
 meridian-engine = { path = "crates/meridian-engine" }
 meridian-server = { path = "crates/meridian-server" }
+meridian-zk = { path = "crates/meridian-zk" }
 
 [workspace.lints.rust]
 warnings = "deny"
@@ -49,3 +51,36 @@ all = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+[profile.dev.package.ark-bn254]
+opt-level = 3
+
+[profile.dev.package.ark-ec]
+opt-level = 3
+
+[profile.dev.package.ark-ff]
+opt-level = 3
+
+[profile.dev.package.ark-poly]
+opt-level = 3
+
+[profile.dev.package.ark-groth16]
+opt-level = 3
+
+[profile.dev.package.ark-r1cs-std]
+opt-level = 3
+
+[profile.dev.package.ark-crypto-primitives]
+opt-level = 3
+
+[profile.dev.package.ark-relations]
+opt-level = 3
+
+[profile.dev.package.ark-std]
+opt-level = 3
+
+[profile.dev.package.ark-serialize]
+opt-level = 3
+
+[profile.dev.package.meridian-zk]
+opt-level = 3

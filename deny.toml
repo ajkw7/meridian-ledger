@@ -9,6 +9,9 @@ yanked = "deny"
 ignore = [
     # chrono 0.4.x is flagged unmaintained (RUSTSEC-2026-0543); transitive/workspace-wide migration tracked separately.
     "RUSTSEC-2026-0543",
+    # ark-relations 0.5.1 pulls tracing-subscriber ^0.2 (RUSTSEC-2025-0055 ANSI escape sequence logging);
+    # Arkworks 0.5 is pinned to avoid groth16#101 in 0.6.0, and meridian-zk does not log untrusted input.
+    "RUSTSEC-2025-0055",
 ]
 
 [licenses]

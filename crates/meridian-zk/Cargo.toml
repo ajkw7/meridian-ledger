@@ -1,0 +1,27 @@
+[package]
+name = "meridian-zk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ark-bn254 = "0.5"
+ark-crypto-primitives = { version = "0.5", default-features = false, features = ["crh", "r1cs"] }
+ark-ec = { version = "0.5", features = ["parallel"] }
+ark-ff = { version = "0.5", features = ["parallel"] }
+ark-groth16 = { version = "0.5", features = ["parallel"] }
+ark-poly = { version = "0.5", features = ["parallel"] }
+ark-r1cs-std = "0.5"
+ark-relations = "0.5"
+ark-serialize = "0.5"
+ark-snark = "0.5"
+ark-std = { version = "0.5", features = ["parallel"] }
+hex.workspace = true
+meridian-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

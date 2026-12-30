@@ -19,6 +19,7 @@ meridian-core.workspace = true
 meridian-engine.workspace = true
 meridian-server.workspace = true
 meridian-storage.workspace = true
+meridian-zk.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
